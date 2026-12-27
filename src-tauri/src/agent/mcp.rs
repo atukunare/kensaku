@@ -700,26 +700,17 @@ fn run_search(
     }))
 }
 
-/// Checks the caller's include scopes, binds folder names to their full
-/// paths, and picks the scopes to add: the requested `path` within the roots,
-/// none when the query is already narrowed to a folder inside them (adding
-/// the roots beside it would widen the search, since includes are ORed), or
-/// else the roots.
+/// Checks the caller's include scopes and picks the scopes to add; see
+/// [`AgentPolicy::search_scopes`].
 fn scoped_base_query(
     policy: &AgentPolicy,
     session: &AgentSession<'_>,
     base_query: &str,
     path: Option<&str>,
 ) -> Result<(String, Vec<String>), ToolFailure> {
-    let (bound, narrows) = policy
-        .bind_query_scopes(base_query, session.folder_names())
-        .map_err(ToolFailure::Invalid)?;
-    let scope_paths = if narrows && path.is_none() {
-        Vec::new()
-    } else {
-        policy.query_scopes(path).map_err(ToolFailure::Invalid)?
-    };
-    Ok((bound, scope_paths))
+    policy
+        .search_scopes(base_query, session.folder_names(), path)
+        .map_err(ToolFailure::Invalid)
 }
 
 /// Exhaustive keyset page: matches strictly after `start_after`. The cap

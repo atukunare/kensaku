@@ -641,19 +641,37 @@ impl AgentPolicy {
                 ScopeCheck::Narrows | ScopeCheck::Deferred => narrows = true,
                 ScopeCheck::Bound(folder) => {
                     narrows = true;
-                    let written = &raw_query[span.clone()];
-                    let open = written.len() - written.trim_start_matches('(').len();
-                    let close = written.len() - written.trim_end_matches(')').len();
+                    // Parentheses only decorate a token (the lexer trims
+                    // them and has no grouping), and a leading one would
+                    // make the key read `(in`, so the binding drops them.
                     bound.push_str(&raw_query[copied..span.start]);
-                    bound.push_str(&written[..open]);
                     bound.push_str(&format!("in:\"{}\"", escape_query_value(&folder)));
-                    bound.push_str(&written[written.len() - close..]);
                     copied = span.end;
                 }
             }
         }
         bound.push_str(&raw_query[copied..]);
         Ok((bound, narrows))
+    }
+
+    /// The query a structured search runs (MCP), with its folder names
+    /// bound, and the scopes to add to it: the requested `path` within the
+    /// roots; none when the query is already narrowed to a folder inside
+    /// them, since includes are ORed and the roots beside it would widen the
+    /// search to sibling folders; or else the roots.
+    pub fn search_scopes(
+        &self,
+        base_query: &str,
+        names: FolderNames<'_>,
+        path: Option<&str>,
+    ) -> Result<(String, Vec<String>), String> {
+        let (bound, narrows) = self.bind_query_scopes(base_query, names)?;
+        let scope_paths = if narrows && path.is_none() {
+            Vec::new()
+        } else {
+            self.query_scopes(path)?
+        };
+        Ok((bound, scope_paths))
     }
 
     fn check_include_scope(
@@ -1665,6 +1683,7 @@ mod scope_tests {
             (root.join("src"), true),
             (root.join("src/main.rs"), false),
             (root.join("dup"), true),
+            (root.join("docs"), true),
             (outside.clone(), true),
             (outside.join("lib"), true),
             (outside.join("dup"), true),
@@ -1724,7 +1743,7 @@ mod scope_tests {
         );
         assert_eq!(
             policy.scope_query_in("(src/ needle)", index).unwrap(),
-            format!("({src} needle)")
+            format!("{src} needle)")
         );
         // A bound query passes the check again, as the daemon runs it.
         let bound = policy.scope_query_in("src/ needle", index).unwrap();
@@ -1798,6 +1817,90 @@ mod scope_tests {
                 .is_err()
         );
         assert!(policy.validate_query_scope_in("x -in:lib", index).is_ok());
+    }
+
+    /// Parses `query` the way search does: intent words compiled first, then
+    /// scopes resolved through the index. Returns the folders it searches.
+    fn searched_folders(metadata: &MetadataStore, query: &str) -> Vec<PathBuf> {
+        let compiled = crate::query::intent::compile_with_aliases(query, &[]).query;
+        let entries = metadata.entries_snapshot();
+        let path_index: std::collections::HashMap<PathBuf, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.path.clone(), index))
+            .collect();
+        let trie = metadata.get_directory_trie();
+        crate::query::parse_query(&compiled, &entries, &path_index, Some(trie.as_ref()), 0)
+            .scopes
+            .into_iter()
+            .filter(|scope| scope.include)
+            .map(|scope| scope.path)
+            .collect()
+    }
+
+    #[test]
+    fn a_bound_folder_survives_intent_compilation() {
+        let (root, _outside, metadata) = folder_index("folder-names-docs");
+        let policy = AgentPolicy {
+            roots: vec![root.to_string_lossy().into_owned()],
+            excluded_extensions: Vec::new(),
+        };
+        let index = FolderNames::Index(&metadata);
+        // `docs` is also an intent word (`type:doc`); bound, it stays a folder.
+        for query in ["docs/ needle", "(docs/ needle)", "needle in:docs"] {
+            let scoped = policy.scope_query_in(query, index).unwrap();
+            assert_eq!(
+                searched_folders(&metadata, &scoped),
+                vec![root.join("docs")],
+                "{query} -> {scoped}"
+            );
+            assert!(!scoped.contains("type:"), "{query} -> {scoped}");
+        }
+    }
+
+    #[test]
+    fn structured_search_stays_inside_the_requested_folder() {
+        let (root, _outside, metadata) = folder_index("folder-names-mcp");
+        let root_string = root.to_string_lossy().into_owned();
+        let policy = AgentPolicy {
+            roots: vec![root_string.clone()],
+            excluded_extensions: Vec::new(),
+        };
+        let index = FolderNames::Index(&metadata);
+        let compose = |base: &str, path: Option<&str>| {
+            let (bound, scopes) = policy.search_scopes(base, index, path).unwrap();
+            compose_query_scoped(&bound, &scopes, None, None, false)
+        };
+
+        // A narrowing folder scope is searched alone, not next to the roots
+        // (which would bring in sibling folders such as `dup`).
+        for base in ["needle in:src", "src/ needle"] {
+            let composed = compose(base, None);
+            assert_eq!(
+                searched_folders(&metadata, &composed),
+                vec![root.join("src")],
+                "{base} -> {composed}"
+            );
+        }
+        // No positive scope, or only negated ones: the roots are added.
+        for base in ["needle", "needle -in:src"] {
+            assert_eq!(
+                searched_folders(&metadata, &compose(base, None)),
+                vec![root.clone()],
+                "{base}"
+            );
+        }
+        // An explicit `path` keeps its own handling.
+        let docs = root.join("docs").to_string_lossy().into_owned();
+        assert_eq!(
+            searched_folders(&metadata, &compose("needle", Some(&docs))),
+            vec![root.join("docs")]
+        );
+        // A daemon session leaves the name, and the roots, to the daemon.
+        let (bound, scopes) = policy
+            .search_scopes("needle in:src", FolderNames::Daemon, None)
+            .unwrap();
+        assert_eq!((bound.as_str(), scopes.len()), ("needle in:src", 0));
     }
 
     #[test]
