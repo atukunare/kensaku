@@ -140,7 +140,7 @@ impl HeadlessIndex {
         limit: usize,
         offset: usize,
     ) -> Result<SearchResponse, String> {
-        if let Ok(value) = crate::daemon::request(
+        match crate::daemon::request(
             "search",
             serde_json::json!({
                 "query": query,
@@ -148,9 +148,16 @@ impl HeadlessIndex {
                 "offset": offset,
                 "snippets": true
             }),
-        ) && let Ok(response) = serde_json::from_value::<SearchResponse>(value)
-        {
-            return Ok(response);
+        ) {
+            Ok(value) => {
+                if let Ok(response) = serde_json::from_value::<SearchResponse>(value) {
+                    return Ok(response);
+                }
+            }
+            // The running daemon refused the scope: that is the policy's
+            // answer, not a missing daemon, so do not search locally instead.
+            Err(error) if is_scope_refusal(&error) => return Err(error),
+            Err(_) => {}
         }
         self.search_local_page_with_snippets(query, limit, offset, true)
     }
@@ -599,17 +606,61 @@ impl AgentPolicy {
         raw_query: &str,
         names: FolderNames<'_>,
     ) -> Result<bool, String> {
-        if self.roots.is_empty() {
-            return Ok(false);
-        }
-        let mut narrows = false;
-        for value in caller_include_scopes(raw_query) {
-            narrows |= self.check_include_scope(&value, names)?;
-        }
-        Ok(narrows)
+        self.bind_query_scopes(raw_query, names)
+            .map(|(_, narrows)| narrows)
     }
 
-    fn check_include_scope(&self, value: &str, names: FolderNames<'_>) -> Result<bool, String> {
+    /// Checks every caller include scope against the roots and binds each
+    /// folder name the index resolved to its full path, as an explicit
+    /// `in:"…"` scope. Returns the query to run and whether the search is
+    /// narrowed to a folder inside the roots, so the roots need not be added.
+    ///
+    /// Binding matters twice: search compiles intent words before it parses
+    /// scopes (a leading `docs/` could become `type:doc`), and the index can
+    /// change between this check and the search, so a name could resolve to
+    /// another folder by then. A full path is looked up as is.
+    ///
+    /// A daemon session leaves names for the daemon to check and bind. It
+    /// reports the query as narrowed so the caller does not add the roots
+    /// beside the name: the daemon adds them itself when the name does not
+    /// narrow the search, and refuses it when it is not inside them.
+    pub fn bind_query_scopes(
+        &self,
+        raw_query: &str,
+        names: FolderNames<'_>,
+    ) -> Result<(String, bool), String> {
+        if self.roots.is_empty() {
+            return Ok((raw_query.to_string(), false));
+        }
+        let mut narrows = false;
+        let mut bound = String::with_capacity(raw_query.len());
+        let mut copied = 0;
+        for (value, span) in caller_include_scopes(raw_query) {
+            match self.check_include_scope(&value, names)? {
+                ScopeCheck::Widens => {}
+                ScopeCheck::Narrows | ScopeCheck::Deferred => narrows = true,
+                ScopeCheck::Bound(folder) => {
+                    narrows = true;
+                    let written = &raw_query[span.clone()];
+                    let open = written.len() - written.trim_start_matches('(').len();
+                    let close = written.len() - written.trim_end_matches(')').len();
+                    bound.push_str(&raw_query[copied..span.start]);
+                    bound.push_str(&written[..open]);
+                    bound.push_str(&format!("in:\"{}\"", escape_query_value(&folder)));
+                    bound.push_str(&written[written.len() - close..]);
+                    copied = span.end;
+                }
+            }
+        }
+        bound.push_str(&raw_query[copied..]);
+        Ok((bound, narrows))
+    }
+
+    fn check_include_scope(
+        &self,
+        value: &str,
+        names: FolderNames<'_>,
+    ) -> Result<ScopeCheck, String> {
         let outside = || {
             format!(
                 "query scope '{}' is outside the configured agent scope; use the 'path' parameter instead",
@@ -627,19 +678,34 @@ impl AgentPolicy {
                     crate::query::TrieMatchResult::Single(folder)
                         if inside(&folder.path.to_string_lossy()) =>
                     {
-                        Ok(true)
+                        Ok(ScopeCheck::Bound(
+                            folder.path.to_string_lossy().into_owned(),
+                        ))
                     }
-                    crate::query::TrieMatchResult::Ambiguous(_) => Err(format!(
-                        "query scope '{}' matches more than one folder; use the 'path' parameter or a full path instead",
-                        value
-                    )),
+                    // Only say the name is ambiguous when every match is
+                    // inside the roots: anything else would tell the caller
+                    // about folders it may not see.
+                    crate::query::TrieMatchResult::Ambiguous(candidates)
+                        if candidates
+                            .iter()
+                            .all(|folder| inside(&folder.path.to_string_lossy())) =>
+                    {
+                        Err(format!(
+                            "query scope '{}' matches more than one folder; use the 'path' parameter or a full path instead",
+                            value
+                        ))
+                    }
                     _ => Err(outside()),
                 }
             }
-            _ if inside(value) => Ok(resolved_scope_path(value).is_dir()),
+            _ if inside(value) => Ok(if resolved_scope_path(value).is_dir() {
+                ScopeCheck::Narrows
+            } else {
+                ScopeCheck::Widens
+            }),
             // The daemon checks the name against its own index before it
             // searches, so passing it on here cannot widen the scope.
-            FolderNames::Daemon if !is_path => Ok(false),
+            FolderNames::Daemon if !is_path => Ok(ScopeCheck::Deferred),
             _ => Err(outside()),
         }
     }
@@ -748,20 +814,39 @@ impl AgentPolicy {
         // narrower `in:` would widen it. Validation proved it is inside them.
         // A folder that does not exist may resolve elsewhere by name, so the
         // roots stay in that case.
-        let has_scope = self.check_include_scopes(raw_query, names)?;
-        let scope_paths = if has_scope {
+        let (query, narrows) = self.bind_query_scopes(raw_query, names)?;
+        let scope_paths = if narrows {
             Vec::new()
         } else {
             self.query_scopes(None)?
         };
         Ok(compose_query_scoped(
-            raw_query,
+            &query,
             &scope_paths,
             None,
             None,
             false,
         ))
     }
+}
+
+/// What one caller include scope means for the search.
+enum ScopeCheck {
+    /// A name the index resolved to exactly this folder, inside the roots.
+    Bound(String),
+    /// A path to an existing folder inside the roots.
+    Narrows,
+    /// A path inside the roots that is not a folder here, so it may resolve
+    /// elsewhere by name: the roots stay composed in.
+    Widens,
+    /// A name the daemon checks and binds against its own index.
+    Deferred,
+}
+
+/// Whether an error from the daemon's search is the agent scope refusing the
+/// query. The CLI must not retry such a query on its local index.
+pub fn is_scope_refusal(error: &str) -> bool {
+    error.starts_with("query scope '")
 }
 
 /// Where a folder name in a query (`src/ needle`, `in:src`) is looked up.
@@ -784,21 +869,21 @@ pub enum FolderNames<'a> {
 
 /// The include scopes a caller wrote: every non-negated `in:` value and a
 /// leading directory-looking word, which the parser also treats as a scope.
-fn caller_include_scopes(raw_query: &str) -> Vec<String> {
-    crate::query::lexer::tokenize(raw_query)
+fn caller_include_scopes(raw_query: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    crate::query::lexer::tokenize_spanned(raw_query)
         .into_iter()
         .enumerate()
-        .filter_map(|(index, token)| match token {
+        .filter_map(|(index, (token, span))| match token {
             crate::query::lexer::Token::KeyValue {
                 negated: false,
                 key,
                 value,
                 ..
-            } if key.eq_ignore_ascii_case("in") => Some(value.trim().to_string()),
+            } if key.eq_ignore_ascii_case("in") => Some((value.trim().to_string(), span)),
             crate::query::lexer::Token::Word(value)
                 if index == 0 && crate::query::parser::is_directory_like(&value) =>
             {
-                Some(value.trim().to_string())
+                Some((value.trim().to_string(), span))
             }
             _ => None,
         })
@@ -1623,10 +1708,27 @@ mod scope_tests {
                 .validate_query_scope_in("needle in:src", index)
                 .is_ok()
         );
+        // The name is bound to the folder it resolved to, so search neither
+        // reads it as an intent word nor resolves it again later.
+        let src = format!(
+            "in:\"{}\"",
+            escape_query_value(&root.join("src").to_string_lossy())
+        );
         assert_eq!(
             policy.scope_query_in("src/ needle", index).unwrap(),
-            "src/ needle"
+            format!("{src} needle")
         );
+        assert_eq!(
+            policy.scope_query_in("needle in:src", index).unwrap(),
+            format!("needle {src}")
+        );
+        assert_eq!(
+            policy.scope_query_in("(src/ needle)", index).unwrap(),
+            format!("({src} needle)")
+        );
+        // A bound query passes the check again, as the daemon runs it.
+        let bound = policy.scope_query_in("src/ needle", index).unwrap();
+        assert_eq!(policy.scope_query_in(&bound, index).unwrap(), bound);
 
         // A name that resolves outside the roots is rejected.
         assert!(
@@ -1643,13 +1745,15 @@ mod scope_tests {
 
         // A name that matches several folders fails closed, even though one
         // of them is inside the roots.
+        // The refusal does not say the other match exists outside the roots.
         let ambiguous = policy
             .validate_query_scope_in("dup/ needle", index)
             .unwrap_err();
         assert!(
-            ambiguous.contains("more than one folder"),
+            ambiguous.contains("outside the configured agent scope"),
             "got: {ambiguous}"
         );
+        assert!(is_scope_refusal(&ambiguous));
         assert!(
             policy
                 .validate_query_scope_in("needle in:dup", index)
@@ -1697,6 +1801,24 @@ mod scope_tests {
     }
 
     #[test]
+    fn ambiguity_is_named_only_when_every_match_is_inside_the_roots() {
+        let (root, outside, metadata) = folder_index("folder-names-ambiguous");
+        // With both folders allowed, saying the name is ambiguous discloses
+        // nothing the caller could not search anyway.
+        let policy = AgentPolicy {
+            roots: vec![
+                root.to_string_lossy().into_owned(),
+                outside.to_string_lossy().into_owned(),
+            ],
+            excluded_extensions: Vec::new(),
+        };
+        let error = policy
+            .validate_query_scope_in("dup/ needle", FolderNames::Index(&metadata))
+            .unwrap_err();
+        assert!(error.contains("more than one folder"), "got: {error}");
+    }
+
+    #[test]
     fn folder_names_without_an_index_fail_closed() {
         let (root, outside, _metadata) = folder_index("folder-names-unresolved");
         let policy = AgentPolicy {
@@ -1718,9 +1840,17 @@ mod scope_tests {
                 .validate_query_scope_in("src/ needle", daemon)
                 .is_ok()
         );
-        assert_ne!(
+        // The roots are not added beside the name: the daemon binds it, or
+        // adds them itself when the name does not narrow the search.
+        assert_eq!(
             policy.scope_query_in("src/ needle", daemon).unwrap(),
             "src/ needle"
+        );
+        // A query without a name, or with only negated scopes, keeps them.
+        assert_ne!(policy.scope_query_in("needle", daemon).unwrap(), "needle");
+        assert_ne!(
+            policy.scope_query_in("needle -in:src", daemon).unwrap(),
+            "needle -in:src"
         );
         let elsewhere = outside.join("lib").to_string_lossy().into_owned();
         assert!(

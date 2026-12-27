@@ -9,7 +9,9 @@
 //! write-capable tool (`reindex`) is disabled unless `mcp_allow_reindex` is
 //! explicitly enabled in config.
 
-use super::{AgentSession, HeadlessIndex, compose_query_scoped, now_unix_secs, truncate_chars};
+use super::{
+    AgentPolicy, AgentSession, HeadlessIndex, compose_query_scoped, now_unix_secs, truncate_chars,
+};
 use crate::config::KensakuConfig;
 use crate::indexer::content::read_text_content;
 use crate::indexer::extract::extract_document;
@@ -591,14 +593,10 @@ fn run_search(
     // when they fall outside the roots (the parser ORs includes together, so
     // appending roots alone would let a caller widen the search).
     let policy = session.policy().map_err(ToolFailure::Execution)?;
-    policy
-        .validate_query_scope_in(base_query, session.folder_names())
-        .map_err(ToolFailure::Invalid)?;
-    let scope_paths = policy
-        .query_scopes(path.as_deref())
-        .map_err(ToolFailure::Invalid)?;
+    let (base_query, scope_paths) =
+        scoped_base_query(&policy, session, base_query, path.as_deref())?;
     let composed = compose_query_scoped(
-        base_query,
+        &base_query,
         &scope_paths,
         ext.as_deref(),
         modified_after.as_deref(),
@@ -702,6 +700,28 @@ fn run_search(
     }))
 }
 
+/// Checks the caller's include scopes, binds folder names to their full
+/// paths, and picks the scopes to add: the requested `path` within the roots,
+/// none when the query is already narrowed to a folder inside them (adding
+/// the roots beside it would widen the search, since includes are ORed), or
+/// else the roots.
+fn scoped_base_query(
+    policy: &AgentPolicy,
+    session: &AgentSession<'_>,
+    base_query: &str,
+    path: Option<&str>,
+) -> Result<(String, Vec<String>), ToolFailure> {
+    let (bound, narrows) = policy
+        .bind_query_scopes(base_query, session.folder_names())
+        .map_err(ToolFailure::Invalid)?;
+    let scope_paths = if narrows && path.is_none() {
+        Vec::new()
+    } else {
+        policy.query_scopes(path).map_err(ToolFailure::Invalid)?
+    };
+    Ok((bound, scope_paths))
+}
+
 /// Exhaustive keyset page: matches strictly after `start_after`. The cap
 /// applies per window, so arbitrarily large result sets stay reachable.
 fn run_search_keyset(
@@ -717,14 +737,10 @@ fn run_search_keyset(
     let modified_after = optional_string(args, "modified_after")?;
 
     let policy = session.policy().map_err(ToolFailure::Execution)?;
-    policy
-        .validate_query_scope_in(base_query, session.folder_names())
-        .map_err(ToolFailure::Invalid)?;
-    let scope_paths = policy
-        .query_scopes(path.as_deref())
-        .map_err(ToolFailure::Invalid)?;
+    let (base_query, scope_paths) =
+        scoped_base_query(&policy, session, base_query, path.as_deref())?;
     let composed = compose_query_scoped(
-        base_query,
+        &base_query,
         &scope_paths,
         ext.as_deref(),
         modified_after.as_deref(),
