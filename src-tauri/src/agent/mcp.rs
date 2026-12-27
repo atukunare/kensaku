@@ -592,7 +592,7 @@ fn run_search(
     // appending roots alone would let a caller widen the search).
     let policy = session.policy().map_err(ToolFailure::Execution)?;
     policy
-        .validate_query_scope(base_query)
+        .validate_query_scope_in(base_query, session.folder_names())
         .map_err(ToolFailure::Invalid)?;
     let scope_paths = policy
         .query_scopes(path.as_deref())
@@ -608,7 +608,7 @@ fn run_search(
     // validate the final composed query as well: they must not be able to
     // inject another scope or operator.
     policy
-        .validate_query_scope(&composed)
+        .validate_query_scope_in(&composed, session.folder_names())
         .map_err(ToolFailure::Invalid)?;
 
     let mut response = session
@@ -718,7 +718,7 @@ fn run_search_keyset(
 
     let policy = session.policy().map_err(ToolFailure::Execution)?;
     policy
-        .validate_query_scope(base_query)
+        .validate_query_scope_in(base_query, session.folder_names())
         .map_err(ToolFailure::Invalid)?;
     let scope_paths = policy
         .query_scopes(path.as_deref())
@@ -731,7 +731,7 @@ fn run_search_keyset(
         true,
     );
     policy
-        .validate_query_scope(&composed)
+        .validate_query_scope_in(&composed, session.folder_names())
         .map_err(ToolFailure::Invalid)?;
 
     let mut response = session

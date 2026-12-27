@@ -127,7 +127,7 @@ impl HeadlessIndex {
             roots: self.config.agent_scoped_roots.clone(),
             excluded_extensions: self.config.excluded_extensions.clone(),
         };
-        let query = policy.scope_query(query)?;
+        let query = policy.scope_query_in(query, FolderNames::Index(&self.metadata))?;
         let mut response = self.search_page(&query, limit, 0)?;
         policy.restrict_response(&mut response, 0);
         Ok(response)
@@ -362,6 +362,15 @@ impl AgentSession<'_> {
         matches!(self, Self::Daemon)
     }
 
+    /// Where this session's searches look folder names up.
+    pub fn folder_names(&self) -> FolderNames<'_> {
+        match self {
+            Self::Daemon => FolderNames::Daemon,
+            Self::Local(index) => FolderNames::Index(&index.metadata),
+            Self::None => FolderNames::Unresolved,
+        }
+    }
+
     /// Loads the security policy for this session.
     ///
     /// This fails closed: a daemon that cannot answer `get_config`, a
@@ -566,43 +575,73 @@ impl AgentPolicy {
     /// word (`private/`, `~/`, `./`) as an implicit include scope. When roots
     /// are configured, every caller include must be inside one of them.
     /// Negated scopes are allowed because they only narrow the result set.
+    ///
+    /// Without an index at hand a folder name is checked as a path only; see
+    /// [`Self::validate_query_scope_in`] to resolve it the way search does.
     pub fn validate_query_scope(&self, raw_query: &str) -> Result<(), String> {
+        self.validate_query_scope_in(raw_query, FolderNames::Unresolved)
+    }
+
+    /// Like [`Self::validate_query_scope`], resolving a folder name such as
+    /// `src/` or `in:src` through `names`, the way search will resolve it.
+    pub fn validate_query_scope_in(
+        &self,
+        raw_query: &str,
+        names: FolderNames<'_>,
+    ) -> Result<(), String> {
+        self.check_include_scopes(raw_query, names).map(|_| ())
+    }
+
+    /// Checks every caller include scope against the roots. Returns whether
+    /// one of them is a folder the search will be narrowed to.
+    fn check_include_scopes(
+        &self,
+        raw_query: &str,
+        names: FolderNames<'_>,
+    ) -> Result<bool, String> {
         if self.roots.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        for (index, token) in crate::query::lexer::tokenize(raw_query)
-            .into_iter()
-            .enumerate()
-        {
-            let scope = match token {
-                crate::query::lexer::Token::KeyValue {
-                    negated: false,
-                    key,
-                    value,
-                    ..
-                } if key.eq_ignore_ascii_case("in") => Some(value),
-                crate::query::lexer::Token::Word(value)
-                    if index == 0 && crate::query::parser::is_directory_like(&value) =>
-                {
-                    Some(value)
+        let mut narrows = false;
+        for value in caller_include_scopes(raw_query) {
+            narrows |= self.check_include_scope(&value, names)?;
+        }
+        Ok(narrows)
+    }
+
+    fn check_include_scope(&self, value: &str, names: FolderNames<'_>) -> Result<bool, String> {
+        let outside = || {
+            format!(
+                "query scope '{}' is outside the configured agent scope; use the 'path' parameter instead",
+                value
+            )
+        };
+        let inside = |path: &str| self.roots.iter().any(|root| scope_contains(root, path));
+
+        // Search looks an absolute path up as is, but any other scope by
+        // name in the index, not against the working directory.
+        let is_path = Path::new(&expand_tilde(value)).is_absolute();
+        match names {
+            FolderNames::Index(metadata) if !is_path => {
+                match resolve_folder_name(metadata, value) {
+                    crate::query::TrieMatchResult::Single(folder)
+                        if inside(&folder.path.to_string_lossy()) =>
+                    {
+                        Ok(true)
+                    }
+                    crate::query::TrieMatchResult::Ambiguous(_) => Err(format!(
+                        "query scope '{}' matches more than one folder; use the 'path' parameter or a full path instead",
+                        value
+                    )),
+                    _ => Err(outside()),
                 }
-                _ => None,
-            };
-            let Some(value) = scope else {
-                continue;
-            };
-            if !self
-                .roots
-                .iter()
-                .any(|root| scope_contains(root, value.trim()))
-            {
-                return Err(format!(
-                    "query scope '{}' is outside the configured agent scope; use the 'path' parameter instead",
-                    value.trim()
-                ));
             }
+            _ if inside(value) => Ok(resolved_scope_path(value).is_dir()),
+            // The daemon checks the name against its own index before it
+            // searches, so passing it on here cannot widen the scope.
+            FolderNames::Daemon if !is_path => Ok(false),
+            _ => Err(outside()),
         }
-        Ok(())
     }
 
     pub fn path_allowed(&self, path: &str) -> bool {
@@ -696,28 +735,20 @@ impl AgentPolicy {
     /// string (the daemon search RPC and the HTTP `GET /search` endpoint):
     /// they cannot trust the caller to have gone through the MCP tool layer.
     pub fn scope_query(&self, raw_query: &str) -> Result<String, String> {
-        self.validate_query_scope(raw_query)?;
+        self.scope_query_in(raw_query, FolderNames::Unresolved)
+    }
+
+    /// Like [`Self::scope_query`], resolving folder names through `names`.
+    pub fn scope_query_in(
+        &self,
+        raw_query: &str,
+        names: FolderNames<'_>,
+    ) -> Result<String, String> {
         // Include scopes are ORed together, so adding the roots next to a
         // narrower `in:` would widen it. Validation proved it is inside them.
         // A folder that does not exist may resolve elsewhere by name, so the
         // roots stay in that case.
-        let has_scope = crate::query::lexer::tokenize(raw_query)
-            .iter()
-            .enumerate()
-            .any(|(index, token)| match token {
-                crate::query::lexer::Token::Word(word) => {
-                    index == 0
-                        && crate::query::parser::is_directory_like(word)
-                        && resolved_scope_path(word).is_dir()
-                }
-                crate::query::lexer::Token::KeyValue {
-                    negated: false,
-                    key,
-                    value,
-                    ..
-                } => key.eq_ignore_ascii_case("in") && resolved_scope_path(value.trim()).is_dir(),
-                _ => false,
-            });
+        let has_scope = self.check_include_scopes(raw_query, names)?;
         let scope_paths = if has_scope {
             Vec::new()
         } else {
@@ -731,6 +762,60 @@ impl AgentPolicy {
             false,
         ))
     }
+}
+
+/// Where a folder name in a query (`src/ needle`, `in:src`) is looked up.
+///
+/// Search resolves a scope that is not an absolute path by name in the index
+/// (exact path, then path suffix, then folder name), so the working directory
+/// says nothing about which folder it will search.
+#[derive(Clone, Copy)]
+pub enum FolderNames<'a> {
+    /// No index at hand: a name is checked as a path only, so one that is not
+    /// inside the roots that way is rejected.
+    Unresolved,
+    /// The index the search runs on. A name passes only when it resolves to
+    /// exactly one folder, inside the roots.
+    Index(&'a MetadataStore),
+    /// The daemon runs the search and checks names against its own index
+    /// first, so a name that is not an absolute path passes here.
+    Daemon,
+}
+
+/// The include scopes a caller wrote: every non-negated `in:` value and a
+/// leading directory-looking word, which the parser also treats as a scope.
+fn caller_include_scopes(raw_query: &str) -> Vec<String> {
+    crate::query::lexer::tokenize(raw_query)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, token)| match token {
+            crate::query::lexer::Token::KeyValue {
+                negated: false,
+                key,
+                value,
+                ..
+            } if key.eq_ignore_ascii_case("in") => Some(value.trim().to_string()),
+            crate::query::lexer::Token::Word(value)
+                if index == 0 && crate::query::parser::is_directory_like(&value) =>
+            {
+                Some(value.trim().to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Resolves a folder name exactly as the search dispatcher does.
+fn resolve_folder_name(metadata: &MetadataStore, name: &str) -> crate::query::TrieMatchResult {
+    let entries = metadata.entries_snapshot();
+    let path_index: std::collections::HashMap<PathBuf, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.path.clone(), index))
+        .collect();
+    metadata
+        .get_directory_trie()
+        .resolve(name, &entries, &path_index)
 }
 
 /// Applies the configured agent-scope roots to an optional requested path.
@@ -1480,6 +1565,168 @@ mod scope_tests {
         assert_eq!(
             AgentPolicy::default().scope_query("  needle  ").unwrap(),
             "needle"
+        );
+    }
+
+    /// An index over real temp folders: `src` and `dup` inside the root,
+    /// `lib` and another `dup` outside it.
+    fn folder_index(tag: &str) -> (PathBuf, PathBuf, MetadataStore) {
+        let root = temp_root(&format!("{tag}-root"));
+        let outside = temp_root(&format!("{tag}-outside"));
+        // No database: the fixture must not read or write the user's index.
+        let mut metadata = MetadataStore::without_db();
+        for (path, is_dir) in [
+            (root.clone(), true),
+            (root.join("src"), true),
+            (root.join("src/main.rs"), false),
+            (root.join("dup"), true),
+            (outside.clone(), true),
+            (outside.join("lib"), true),
+            (outside.join("dup"), true),
+        ] {
+            if is_dir {
+                std::fs::create_dir_all(&path).unwrap();
+            } else {
+                std::fs::write(&path, "x").unwrap();
+            }
+            metadata.add(crate::indexer::walker::FileEntry {
+                id: 0,
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                path,
+                extension: None,
+                size: 1,
+                modified: 1,
+                is_dir,
+                dev: 0,
+                ino: 0,
+                char_bloom: 0,
+                content_pending: false,
+            });
+        }
+        (root, outside, metadata)
+    }
+
+    #[test]
+    fn folder_names_resolve_through_the_index() {
+        let (root, outside, metadata) = folder_index("folder-names");
+        let policy = AgentPolicy {
+            roots: vec![root.to_string_lossy().into_owned()],
+            excluded_extensions: Vec::new(),
+        };
+        let index = FolderNames::Index(&metadata);
+
+        // A short name that resolves to a folder inside the roots is allowed,
+        // leading or as `in:`, and the search stays narrowed to it.
+        assert!(policy.validate_query_scope_in("src/ needle", index).is_ok());
+        assert!(
+            policy
+                .validate_query_scope_in("needle in:src", index)
+                .is_ok()
+        );
+        assert_eq!(
+            policy.scope_query_in("src/ needle", index).unwrap(),
+            "src/ needle"
+        );
+
+        // A name that resolves outside the roots is rejected.
+        assert!(
+            policy
+                .validate_query_scope_in("lib/ needle", index)
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_query_scope_in("needle in:lib", index)
+                .is_err()
+        );
+        assert!(policy.scope_query_in("lib/ needle", index).is_err());
+
+        // A name that matches several folders fails closed, even though one
+        // of them is inside the roots.
+        let ambiguous = policy
+            .validate_query_scope_in("dup/ needle", index)
+            .unwrap_err();
+        assert!(
+            ambiguous.contains("more than one folder"),
+            "got: {ambiguous}"
+        );
+        assert!(
+            policy
+                .validate_query_scope_in("needle in:dup", index)
+                .is_err()
+        );
+
+        // A name that is not indexed is rejected.
+        assert!(
+            policy
+                .validate_query_scope_in("nothere/ needle", index)
+                .is_err()
+        );
+        // The working directory does not decide the scope either: `./src/`
+        // is looked up by name, like search does.
+        assert!(
+            policy
+                .validate_query_scope_in("./src/ needle", index)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_query_scope_in("../lib/ needle", index)
+                .is_err()
+        );
+
+        // Absolute paths keep the path check.
+        let inside = root.join("src").to_string_lossy().into_owned();
+        let elsewhere = outside.join("lib").to_string_lossy().into_owned();
+        assert!(
+            policy
+                .validate_query_scope_in(&format!("in:\"{inside}\" x"), index)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_query_scope_in(&format!("in:\"{elsewhere}\" x"), index)
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_query_scope_in("in:\"/etc\" x", index)
+                .is_err()
+        );
+        assert!(policy.validate_query_scope_in("x -in:lib", index).is_ok());
+    }
+
+    #[test]
+    fn folder_names_without_an_index_fail_closed() {
+        let (root, outside, _metadata) = folder_index("folder-names-unresolved");
+        let policy = AgentPolicy {
+            roots: vec![root.to_string_lossy().into_owned()],
+            excluded_extensions: Vec::new(),
+        };
+
+        // Without an index a name is only a path relative to the working
+        // directory, which is not inside the temp root.
+        assert!(policy.validate_query_scope("src/ needle").is_err());
+        assert!(policy.scope_query("src/ needle").is_err());
+
+        // A daemon session passes names on: the daemon checks them against
+        // its own index before it searches. Absolute paths are still checked
+        // here, and the roots stay composed in.
+        let daemon = FolderNames::Daemon;
+        assert!(
+            policy
+                .validate_query_scope_in("src/ needle", daemon)
+                .is_ok()
+        );
+        assert_ne!(
+            policy.scope_query_in("src/ needle", daemon).unwrap(),
+            "src/ needle"
+        );
+        let elsewhere = outside.join("lib").to_string_lossy().into_owned();
+        assert!(
+            policy
+                .validate_query_scope_in(&format!("in:\"{elsewhere}\" x"), daemon)
+                .is_err()
         );
     }
 
