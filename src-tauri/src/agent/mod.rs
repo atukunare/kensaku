@@ -665,6 +665,8 @@ impl AgentPolicy {
         names: FolderNames<'_>,
         path: Option<&str>,
     ) -> Result<(String, Vec<String>), String> {
+        // A blank `path` is no path, here as in `query_scopes`.
+        let path = path.map(str::trim).filter(|path| !path.is_empty());
         let (bound, narrows) = self.bind_query_scopes(base_query, names)?;
         let scope_paths = if narrows && path.is_none() {
             Vec::new()
@@ -1890,6 +1892,11 @@ mod scope_tests {
                 "{base}"
             );
         }
+        // A blank `path` is no path: the folder scope still stands alone.
+        assert_eq!(
+            searched_folders(&metadata, &compose("needle in:src", Some("  "))),
+            vec![root.join("src")]
+        );
         // An explicit `path` keeps its own handling.
         let docs = root.join("docs").to_string_lossy().into_owned();
         assert_eq!(
