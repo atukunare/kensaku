@@ -10,5 +10,11 @@
     "screenshots": "지난주 스크린샷",
     "videos": "용량 큰 동영상",
     "invoice": "청구서"
+  },
+  "suggestionQueries": {
+    "resume": "latest 이력서",
+    "screenshots": "스크린샷 last week",
+    "videos": "size:>100mb type:video",
+    "invoice": "청구서"
   }
 }

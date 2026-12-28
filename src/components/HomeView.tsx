@@ -87,14 +87,13 @@ export function HomeView({
   const recent = data.recent.slice(0, 18);
   const saved = data.saved_searches ?? [];
   const recentQueries = (propRecentQueries ?? data.recent_queries ?? []).filter(Boolean);
-  // Labels are localized; the query sent to search stays in the syntax the
-  // intent compiler understands, so each suggestion applies its filters.
-  const suggestions = [
-    { label: t("suggestions.resume"), query: "latest resume" },
-    { label: t("suggestions.screenshots"), query: "screenshots from last week" },
-    { label: t("suggestions.videos"), query: "big videos" },
-    { label: t("suggestions.invoice"), query: "invoice" },
-  ];
+  // Each label is localized. Its query keeps the search word in the user's
+  // language and adds the filters the intent compiler understands, so a
+  // suggestion both matches local file names and applies its filters.
+  const suggestions = (["resume", "screenshots", "videos", "invoice"] as const).map((key) => ({
+    label: t(`suggestions.${key}`),
+    query: t(`suggestionQueries.${key}`),
+  }));
 
   if (recent.length === 0) {
     if (recentQueries.length === 0) {
