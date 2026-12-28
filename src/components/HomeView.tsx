@@ -87,11 +87,13 @@ export function HomeView({
   const recent = data.recent.slice(0, 18);
   const saved = data.saved_searches ?? [];
   const recentQueries = (propRecentQueries ?? data.recent_queries ?? []).filter(Boolean);
+  // Labels are localized; the query sent to search stays in the syntax the
+  // intent compiler understands, so each suggestion applies its filters.
   const suggestions = [
-    t("suggestions.resume"),
-    t("suggestions.screenshots"),
-    t("suggestions.videos"),
-    t("suggestions.invoice"),
+    { label: t("suggestions.resume"), query: "latest resume" },
+    { label: t("suggestions.screenshots"), query: "screenshots from last week" },
+    { label: t("suggestions.videos"), query: "big videos" },
+    { label: t("suggestions.invoice"), query: "invoice" },
   ];
 
   if (recent.length === 0) {
@@ -100,15 +102,15 @@ export function HomeView({
         <div className="flex flex-1 flex-col items-start justify-end gap-4 px-4 pb-8">
           <p className="t-moment rise-in max-w-md text-muted">{t("emptyHint")}</p>
           <div className="flex flex-wrap gap-1.5">
-            {suggestions.map((q, i) => (
+            {suggestions.map(({ label, query }, i) => (
               <button
-                key={q}
+                key={query}
                 type="button"
-                onClick={() => onSearch(q)}
+                onClick={() => onSearch(query)}
                 style={{ ["--stagger-delay" as string]: `${120 + i * 50}ms` }}
                 className="btn btn-secondary rise-in h-8 !rounded-full"
               >
-                {q}
+                {label}
               </button>
             ))}
           </div>
@@ -150,16 +152,16 @@ export function HomeView({
           <div className="flex w-full flex-col gap-2 pt-1">
             <p className="t-moment rise-in max-w-md text-muted">{t("emptyHint")}</p>
             <div className="flex flex-wrap gap-1.5">
-              {suggestions.map((q, i) => (
+              {suggestions.map(({ label, query }, i) => (
                 <button
-                  key={q}
+                  key={query}
                   type="button"
-                  onClick={() => onSearch(q)}
-                  title={q}
+                  onClick={() => onSearch(query)}
+                  title={label}
                   style={{ ["--stagger-delay" as string]: `${(recentQueries.length + i) * 35 + 80}ms` }}
                   className="btn btn-secondary rise-in h-8 max-w-[260px] truncate !rounded-full opacity-70 hover:opacity-100"
                 >
-                  {q}
+                  {label}
                 </button>
               ))}
             </div>

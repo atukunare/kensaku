@@ -5,7 +5,7 @@
   "placeholderEmpty": "입력해서 검색",
   "placeholders": {
     "everything": "전체 검색",
-    "invoice": "지난주 청구서",
+    "invoice": "청구서 modified:<7d",
     "pdf": "type:pdf in:~/Projects",
     "chart": "차트가 있는 스크린샷"
   },
