@@ -13,7 +13,7 @@
   },
   "suggestionQueries": {
     "resume": "latest 이력서",
-    "screenshots": "스크린샷 last week",
+    "screenshots": "스크린샷 type:image modified:<7d",
     "videos": "size:>100mb type:video",
     "invoice": "청구서"
   }
